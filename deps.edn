@@ -1,5 +1,5 @@
 {:paths ["src"]
- :deps {org.babashka/libesbuild {:mvn/version "0.28.2-4"}
+ :deps {org.babashka/libesbuild {:mvn/version "0.28.2-6"}
         org.babashka/ffi {:mvn/version "0.1.2"}
         org.babashka/artifact {:git/url "https://github.com/babashka/babashka.artifact"
                                :git/sha "bdb3e6a0b3fa08bbcde5b1e6752c50ed7de07dc3"}
