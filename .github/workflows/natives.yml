@@ -14,7 +14,7 @@ jobs:
   # zig cross compiles the linux and windows shims, and Xcode covers both mac
   # architectures, so one macOS runner builds the whole jar.
   jar:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
