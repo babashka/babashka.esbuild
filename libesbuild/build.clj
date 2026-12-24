@@ -1,9 +1,13 @@
 (ns build
-  (:require [clojure.string :as str]
+  (:require [babashka.artifact :as artifact]
+            [babashka.fs :as fs]
+            [clojure.edn :as edn]
+            [clojure.string :as str]
             [clojure.tools.build.api :as b]
             [deps-deploy.deps-deploy :as dd]
             [shim]
-            [versions]))
+            [versions])
+  (:import [java.util.zip ZipFile]))
 
 (def lib 'org.babashka/libesbuild)
 (def version (versions/libesbuild "."))
@@ -25,12 +29,12 @@
 (def esbuild-version
   (str "v" (first (str/split version #"-"))))
 
-(def shared-libraries
-  #{"babashka/esbuild/darwin-aarch64/libesbuild.dylib"
-    "babashka/esbuild/darwin-x86_64/libesbuild.dylib"
-    "babashka/esbuild/linux-aarch64/libesbuild.so"
-    "babashka/esbuild/linux-x86_64/libesbuild.so"
-    "babashka/esbuild/windows-x86_64/esbuild.dll"})
+(def platforms
+  #{[:macos :aarch64] [:macos :x86_64]
+    [:linux :aarch64] [:linux :x86_64]
+    [:windows :x86_64]})
+
+(def manifest-path "META-INF/babashka/artifacts/org.babashka/libesbuild/manifest.edn")
 
 (def source-hash (shim/source-hash "."))
 
@@ -43,16 +47,39 @@
       (and (str/includes? s esbuild-version)
            (str/includes? s source-hash)))))
 
-(defn- natives-ready? []
-  (every? (fn [n]
-            (let [f (java.io.File. (str "resources/" n))]
-              (and (.exists f)
-                   (pos? (.length f))
-                   (built-from-sources? (java.io.FileInputStream. f)))))
-          shared-libraries))
+(defn- problems
+  "Returns a sequence of problems with the manifest and the zip files in dir."
+  [dir]
+  (let [manifest (fs/path dir manifest-path)
+        artifacts (when (fs/exists? manifest)
+                    (:artifacts (edn/read-string (slurp (fs/file manifest)))))
+        zip-path #(subs (:url %) (count "classpath:"))
+        expected (into #{manifest-path} (map zip-path) artifacts)
+        found (when (fs/directory? dir)
+                (->> (fs/glob dir "**")
+                     (filter fs/regular-file?)
+                     (map #(str/replace (str (fs/relativize dir %)) "\\" "/"))))]
+    (concat
+     (for [platform (sort (remove (set (map (juxt :os :arch) artifacts)) platforms))]
+       (str "missing platform " platform))
+     (for [path (sort (remove expected found))]
+       (str "unexpected file " path))
+     (for [{:keys [sha256 file] :as artifact} artifacts
+           :let [path (zip-path artifact)
+                 zip (fs/path dir path)
+                 problem (cond
+                           (not (fs/exists? zip)) "missing"
+                           (not= sha256 (artifact/sha256 zip)) "wrong SHA-256"
+                           :else (with-open [zf (ZipFile. (fs/file zip))]
+                                   (if-let [entry (.getEntry zf file)]
+                                     (when-not (built-from-sources? (.getInputStream zf entry))
+                                       "not built from the current sources")
+                                     (str "missing " file))))]
+           :when problem]
+       (str path ": " problem)))))
 
 (defn- ensure-natives! []
-  (when-not (natives-ready?)
+  (when (seq (problems "resources"))
     (println "shims missing or stale, running bb natives --all")
     (let [{:keys [exit]} (b/process {:command-args ["bb" "natives" "--all"] :dir ".."})]
       (when-not (zero? exit)
@@ -62,44 +89,14 @@
   "Clojars keeps every version it accepts, so a jar that is missing a platform
   must not leave this machine."
   []
-  (when-not (.exists (java.io.File. jar-file))
-    (throw (ex-info (str jar-file " does not exist. Run clojure -T:build jar")
-                    {:jar jar-file})))
-  (with-open [jar (java.util.jar.JarFile. (java.io.File. jar-file))]
-    (let [entries (into {} (map (juxt #(.getName ^java.util.jar.JarEntry %)
-                                      #(.getSize ^java.util.jar.JarEntry %)))
-                        (enumeration-seq (.entries jar)))
-          under (fn [n] (and (str/starts-with? n "babashka/esbuild/")
-                             (not (str/ends-with? n "/"))))
-          unexpected (sort (remove (conj shared-libraries "babashka/esbuild/version")
-                                   (filter under (keys entries))))
-          missing (sort (remove entries shared-libraries))
-          empty-ones (sort (filter #(zero? (get entries % 0)) shared-libraries))]
-      (when (seq missing)
-        (throw (ex-info (str "jar is missing " (count missing) " of "
-                             (count shared-libraries) " shared libraries: "
-                             (str/join ", " missing)
-                             "\nRun bb natives --all")
-                        {:missing missing})))
-      (when (seq empty-ones)
-        (throw (ex-info (str "jar has empty shared libraries: "
-                             (str/join ", " empty-ones))
-                        {:empty empty-ones})))
-      (when (seq unexpected)
-        (throw (ex-info (str "jar carries files it should not: "
-                             (str/join ", " unexpected)
-                             "\nDelete libesbuild/resources and run bb natives --all")
-                        {:unexpected unexpected})))
-      (let [stale (sort (remove #(built-from-sources?
-                                  (.getInputStream jar (.getEntry jar %)))
-                                shared-libraries))]
-        (when (seq stale)
-          (throw (ex-info (str "these shared libraries were not built from esbuild "
-                               esbuild-version " and shim sources " source-hash ": "
-                               (str/join ", " stale)
-                               "\nDelete libesbuild/resources and run bb natives --all")
-                          {:stale stale :expected esbuild-version
-                           :source-hash source-hash})))))))
+  (fs/with-temp-dir [dir {}]
+    (fs/unzip jar-file dir)
+    (doseq [path ["META-INF/MANIFEST.MF" "META-INF/maven" "META-INF/licenses"]]
+      (fs/delete-tree (fs/path dir path)))
+    (when-let [problems (seq (problems dir))]
+      (throw (ex-info (str "Invalid jar " jar-file ":\n" (str/join "\n" problems)
+                           "\nRun bb natives --all")
+                      {:problems problems})))))
 
 (defn clean [_]
   (b/delete {:path "target"})
@@ -107,10 +104,10 @@
 
 (defn jar [_]
   (ensure-natives!)
+  (b/delete {:path class-dir})
   (b/copy-dir {:src-dirs ["resources"] :target-dir class-dir})
   (b/copy-file {:src "LICENSE-esbuild.md"
                 :target (str class-dir "/META-INF/licenses/esbuild/LICENSE.md")})
-  (spit (java.io.File. class-dir "babashka/esbuild/version") version)
   (b/write-pom {:class-dir class-dir
                 :lib lib
                 :version version
@@ -128,7 +125,7 @@
   (b/jar {:class-dir class-dir :jar-file jar-file})
   (verify-jar!)
   (println "wrote" jar-file (str "(" (size jar-file) ")"))
-  (println "platforms:" (count shared-libraries) "of" (count shared-libraries)))
+  (println "platforms:" (count platforms)))
 
 (defn install [_]
   (jar nil)
