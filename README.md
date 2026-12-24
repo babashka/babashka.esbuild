@@ -41,10 +41,11 @@ plus a shim number, so `0.28.2-2` holds esbuild v0.28.2. `babashka.esbuild`
 depends on it, so a release of this library pins one esbuild.
 
 The operating system loads a shared library from a file, so the first call
-unpacks the one for your platform into
-`<xdg-cache>/babashka/esbuild/<libesbuild version>/`. Later runs load it from
-there. The version sits in the path, so an upgrade writes a new directory
-instead of changing a file another process may be using.
+unpacks the one for your platform into the cache of
+[babashka.artifact](https://github.com/babashka/babashka.artifact#cache). Later
+runs load it from there. The path contains the SHA-256 of the zip file with the
+library, so an upgrade writes a new directory instead of changing a file another
+process may be using.
 
 ## Usage
 
